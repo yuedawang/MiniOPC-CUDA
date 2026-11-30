@@ -1,0 +1,97 @@
+name: GPU Simulator
+
+# Optional, non-required check. Hosted runners have no GPU, so this builds the
+# CUDA backend and runs the two CUDA tests on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). They compare the CUDA optics
+# and OPC loop against the CPU reference. A simulator cannot reproduce
+# hardware timing or every hardware detail, so this complements real-GPU
+# testing and does not replace it.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "cuda/**"
+      - "src/**"
+      - "include/**"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-tests:
+    name: CUDA tests (CUDA 13.0 and simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      # library-path is off so the binaries load the toolkit's own cuFFT.
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+          library-path: 'false'
+
+      # 90-virtual embeds PTX only, which the simulator runs, and the simulator
+      # needs a shared CUDA runtime.
+      - name: Configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMINIOPC_ENABLE_CUDA=ON \
+            -DMINIOPC_CUDA_ARCHITECTURES=90-virtual \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+
+      - name: Build
+        run: cmake --build build -j3 --target miniopc_cuda_optics_test miniopc_cuda_opc_test
+
+      # The tests return 77 (a ctest skip) when no device is found, so they are
+      # run directly and must exit 0 and print their pass line. The simulator's
+      # per-launch counters (on stderr) must show the expected launches of the
+      # three project kernels: 2 optics calls in the optics test and 13 in the
+      # OPC test (the initial image plus 12 iterations).
+      - name: Test
+        working-directory: build
+        run: |
+          ldd ./miniopc_cuda_optics_test | grep -E "libcudart|libcufft"
+          status=0
+          check() {
+            t=$1; pass=$2; n=$3
+            echo "::group::$t"
+            rc=0
+            vgpu run --counters ./$t > $t.out 2> $t.err || rc=$?
+            cat $t.out
+            grep -vE '^\[vgpu\]\[counters\]|^ ' $t.err || true
+            echo "exit code: $rc"
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then echo "::error::$t exited with $rc"; status=1; fi
+            if ! grep -qx "$pass" $t.out; then echo "::error::$t did not print its pass line"; status=1; fi
+            if ! grep -q "virtual GPU platform initialized: 1 x nvidia/h100" $t.err; then
+              echo "::error::$t did not start on the simulated H100"; status=1
+            fi
+            if grep -qE "VirtualGPU error|skipped|no CUDA device|test failed" $t.out $t.err; then
+              echo "::error::$t reported a device problem, a skip or a failure"; status=1
+            fi
+            for k in "prepare_real_to_complex $((2 * n))" "multiply_complex $n" "crop_normalize_and_square $n"; do
+              set -- $k
+              c=$(grep -c "^\[vgpu\]\[counters\] .*$1" $t.err || true)
+              echo "$t $1 launches: $c (expected $2)"
+              if [ "$c" -ne "$2" ]; then echo "::error::$t launched $1 $c times, expected $2"; status=1; fi
+            done
+          }
+          check miniopc_cuda_optics_test "MiniOPC-CUDA optical validation passed." 2
+          check miniopc_cuda_opc_test "MiniOPC-CUDA CPU/CUDA OPC consistency test passed." 13
+          exit $status
